@@ -21,6 +21,7 @@ Supported models (--model):
     audio-flamingo-3  nvidia/audio-flamingo-3-hf            (one audio per prompt -> references are spliced in front)
     voxtral           mistralai/Voxtral-Mini-3B-2507        (use --model-id mistralai/Voxtral-Small-24B-2507 for the big one)
     midashenglm       mispeech/midashenglm-7b-0804-bf16     (one audio per prompt -> references are spliced in front)
+    gemma-4           google/gemma-4-12B-it                 (or --model-id google/gemma-4-E4B-it; gated: needs HF_TOKEN)
     dry-run           no model: prepares audio, prints prompts, writes the spliced test audio so you can listen to it
 
 Examples
@@ -219,6 +220,32 @@ def splice_parts(parts, cache_dir, tag):
     return [("audio", (merged, path, "spliced")), ("text", intro + "\n\n" + "\n\n".join(texts))]
 
 
+def split_into_clips(parts, clip_s, max_clips=None):
+    """Split every audio part into clips of at most `clip_s` seconds (for models that only hear
+    ~30 s per clip). Returns (parts, note); note says how much audio was dropped by `max_clips`."""
+    if not clip_s:
+        return parts, ""
+    out, n_clips, dropped = [], 0, 0.0
+    step = int(clip_s * SR)
+    for kind, val in parts:
+        if kind == "text":
+            out.append((kind, val))
+            continue
+        arr, path, label = val
+        pieces = [arr[i:i + step] for i in range(0, len(arr), step)] or [arr]
+        for j, piece in enumerate(pieces, 1):
+            if max_clips is not None and n_clips >= max_clips:
+                dropped += len(piece) / SR
+                continue
+            lab = label if len(pieces) == 1 else f"{label}, part {j} of {len(pieces)}"
+            if len(pieces) > 1:
+                out.append(("text", lab + ":"))
+            out.append(("audio", (piece, path, lab)))
+            n_clips += 1
+    note = f"context limit: last {dropped:.0f}s not heard" if dropped else ""
+    return out, note
+
+
 # ----------------------------------------------------------------------------------------------
 # Model backends. Each takes a list of parts and returns the model's text reply.
 # ----------------------------------------------------------------------------------------------
@@ -271,24 +298,7 @@ class Qwen2Audio:
         self.note = ""
 
     def _split(self, parts):
-        out, n_clips, dropped = [], 0, 0.0
-        for kind, val in parts:
-            if kind == "text":
-                out.append((kind, val))
-                continue
-            arr, path, label = val
-            step = self.max_clip_s * SR
-            pieces = [arr[i:i + step] for i in range(0, len(arr), step)] or [arr]
-            for j, piece in enumerate(pieces, 1):
-                if n_clips >= self.max_clips:
-                    dropped += len(piece) / SR
-                    continue
-                lab = label if len(pieces) == 1 else f"{label}, part {j} of {len(pieces)}"
-                if len(pieces) > 1:
-                    out.append(("text", lab + ":"))
-                out.append(("audio", (piece, path, lab)))
-                n_clips += 1
-        self.note = f"qwen2-audio context limit: last {dropped:.0f}s not heard" if dropped else ""
+        out, self.note = split_into_clips(parts, self.max_clip_s, self.max_clips)
         return out
 
     def generate(self, parts, max_new_tokens):
@@ -419,7 +429,40 @@ class MiDashengLM:
         return self.tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
 
 
-def build_backend(name, model_id):
+class Gemma4:
+    """google/gemma-4-12B-it (encoder-free audio) or google/gemma-4-E4B-it / -E2B-it (audio encoder).
+    The E-models silently truncate each clip at 30 s, so audio is split into 30 s clips by default."""
+    multi_audio = True
+    name = "gemma-4"
+    default_id = "google/gemma-4-12B-it"
+
+    def __init__(self, model_id, clip_s=30):
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = AutoModelForImageTextToText.from_pretrained(model_id, device_map="auto",
+                                                                 **_dtype_kw(torch.bfloat16))
+        self.clip_s = clip_s
+        self.note = ""
+
+    def generate(self, parts, max_new_tokens):
+        parts, self.note = split_into_clips(parts, self.clip_s)
+        content, audios = [], []
+        for kind, val in parts:
+            if kind == "text":
+                content.append({"type": "text", "text": val})
+            else:
+                content.append({"type": "audio", "audio": val[1]})
+                audios.append(val[0])
+        conv = [{"role": "user", "content": content}]
+        text = self.processor.apply_chat_template(conv, add_generation_prompt=True, tokenize=False)
+        inputs = self.processor(text=text, audio=audios, return_tensors="pt")
+        inputs = _to_device(inputs, self.model.device, self.model.dtype)
+        out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        return self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+
+
+def build_backend(name, model_id, clip_s=30):
     if name == "dry-run":
         return DryRun()
     if name == "qwen2-audio":
@@ -439,6 +482,8 @@ def build_backend(name, model_id):
         return Voxtral(model_id or Voxtral.default_id)
     if name == "midashenglm":
         return MiDashengLM(model_id or MiDashengLM.default_id)
+    if name == "gemma-4":
+        return Gemma4(model_id or Gemma4.default_id, clip_s=clip_s)
     raise ValueError(f"unknown model {name}")
 
 
@@ -576,7 +621,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True,
                     choices=["qwen2-audio", "qwen2.5-omni", "qwen3-omni", "audio-flamingo-3", "voxtral",
-                             "midashenglm", "dry-run"])
+                             "midashenglm", "gemma-4", "dry-run"])
     ap.add_argument("--model-id", help="override the Hugging Face model id")
     ap.add_argument("--audio-dir", required=True, help="folder with HC01.wav ... (03_judging_audio)")
     ap.add_argument("--ref-dir", help="folder with the reference interviews (default: <audio-dir>/reference)")
@@ -592,6 +637,9 @@ def main():
                     help="trim submissions to this length (the rules allowed judging only the first part "
                          "of entries much longer than 3 minutes)")
     ap.add_argument("--max-new-tokens", type=int, default=300)
+    ap.add_argument("--clip-seconds", type=float, default=30,
+                    help="gemma-4 only: split audio into clips of this length (0 = no splitting; "
+                         "the E2B/E4B models truncate anything longer than 30 s)")
     ap.add_argument("--out-dir", default="hackacon_scores")
     ap.add_argument("--tag", default="", help="suffix for output file names, e.g. to compare prompt variants")
     args = ap.parse_args()
@@ -632,7 +680,7 @@ def main():
     todo = [(f, c, s) for f in files for c, s in tasks if (f.name, c) not in done]
 
     durations = {}
-    backend = build_backend(args.model, args.model_id) if todo else None
+    backend = build_backend(args.model, args.model_id, args.clip_seconds) if todo else None
 
     for f in files:
         sub = load_16k(f)
