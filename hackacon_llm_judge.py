@@ -22,6 +22,8 @@ Supported models (--model):
     voxtral           mistralai/Voxtral-Mini-3B-2507        (use --model-id mistralai/Voxtral-Small-24B-2507 for the big one)
     midashenglm       mispeech/midashenglm-7b-0804-bf16     (one audio per prompt -> references are spliced in front)
     gemma-4           google/gemma-4-12B-it                 (or --model-id google/gemma-4-E4B-it; gated: needs HF_TOKEN)
+    vllm-server       any model already running in vLLM/SGLang (OpenAI API); give its name with --model-id,
+                      e.g. XiaomiMiMo/MiMo-V2.6-Flash-RL, stepfun-ai/Step-Audio-R1.1
     dry-run           no model: prepares audio, prints prompts, writes the spliced test audio so you can listen to it
 
 Examples
@@ -462,7 +464,69 @@ class Gemma4:
         return self.processor.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
 
 
-def build_backend(name, model_id, clip_s=30):
+class VLLMServer:
+    """Talks to an OpenAI-compatible server (vLLM or SGLang) that is already running the model, e.g.
+        vllm serve XiaomiMiMo/MiMo-V2.6-Flash-RL --tensor-parallel-size 4 --trust-remote-code \
+             --max-model-len 32768 --reasoning-parser mimo --limit-mm-per-prompt '{"audio": 8}'
+    Audio is sent inline as base64 WAV ("input_audio"). --model-id must match the server's model name."""
+    name = "vllm-server"
+
+    def __init__(self, model_id, server_url, single_audio=False, thinking=None, wait_s=600):
+        import requests
+        self.requests = requests
+        self.url = server_url.rstrip("/")
+        self.model_id = model_id
+        self.multi_audio = not single_audio
+        self.thinking = thinking
+        self.note = ""
+        t0 = time.time()
+        while True:  # wait until the server answers
+            try:
+                r = requests.get(self.url + "/models", timeout=10)
+                if r.ok:
+                    served = [m["id"] for m in r.json().get("data", [])]
+                    if model_id not in served:
+                        sys.exit(f"--model-id {model_id!r} is not served at {self.url}; server has {served}")
+                    print(f"Connected to {self.url} ({model_id})")
+                    break
+            except requests.exceptions.RequestException:
+                pass
+            if time.time() - t0 > wait_s:
+                sys.exit(f"No OpenAI-compatible server answered at {self.url} within {wait_s}s")
+            time.sleep(15)
+
+    @staticmethod
+    def _b64_wav(arr):
+        import base64
+        import io
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, arr, SR, format="WAV", subtype="PCM_16")
+        return base64.b64encode(buf.getvalue()).decode()
+
+    def generate(self, parts, max_new_tokens):
+        content = []
+        for kind, val in parts:
+            if kind == "text":
+                content.append({"type": "text", "text": val})
+            else:
+                content.append({"type": "input_audio",
+                                "input_audio": {"data": self._b64_wav(val[0]), "format": "wav"}})
+        body = {"model": self.model_id, "messages": [{"role": "user", "content": content}],
+                "max_tokens": max_new_tokens, "temperature": 0.0}
+        if self.thinking is not None:
+            body["chat_template_kwargs"] = {"enable_thinking": self.thinking}
+        r = self.requests.post(self.url + "/chat/completions", json=body, timeout=3600)
+        if not r.ok:
+            raise RuntimeError(f"server returned {r.status_code}: {r.text[:500]}")
+        msg = r.json()["choices"][0]["message"]
+        answer = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        # the scores should be in the answer; fall back to the reasoning text if the answer has no JSON
+        return answer if "{" in answer else (answer + "\n" + reasoning).strip()
+
+
+def build_backend(name, model_id, clip_s=30, args=None):
     if name == "dry-run":
         return DryRun()
     if name == "qwen2-audio":
@@ -484,6 +548,12 @@ def build_backend(name, model_id, clip_s=30):
         return MiDashengLM(model_id or MiDashengLM.default_id)
     if name == "gemma-4":
         return Gemma4(model_id or Gemma4.default_id, clip_s=clip_s)
+    if name == "vllm-server":
+        if not model_id:
+            sys.exit("--model vllm-server needs --model-id (the model name the server is serving)")
+        thinking = {"on": True, "off": False}.get(args.thinking)
+        return VLLMServer(model_id, args.server_url, single_audio=args.server_single_audio, thinking=thinking,
+                          wait_s=args.server_wait)
     raise ValueError(f"unknown model {name}")
 
 
@@ -621,7 +691,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True,
                     choices=["qwen2-audio", "qwen2.5-omni", "qwen3-omni", "audio-flamingo-3", "voxtral",
-                             "midashenglm", "gemma-4", "dry-run"])
+                             "midashenglm", "gemma-4", "vllm-server", "dry-run"])
     ap.add_argument("--model-id", help="override the Hugging Face model id")
     ap.add_argument("--audio-dir", required=True, help="folder with HC01.wav ... (03_judging_audio)")
     ap.add_argument("--ref-dir", help="folder with the reference interviews (default: <audio-dir>/reference)")
@@ -637,6 +707,15 @@ def main():
                     help="trim submissions to this length (the rules allowed judging only the first part "
                          "of entries much longer than 3 minutes)")
     ap.add_argument("--max-new-tokens", type=int, default=300)
+    ap.add_argument("--server-url", default="http://localhost:8000/v1",
+                    help="vllm-server only: OpenAI-compatible endpoint")
+    ap.add_argument("--server-single-audio", action="store_true",
+                    help="vllm-server only: splice references + submission into one audio (if the server "
+                         "allows only one audio per prompt)")
+    ap.add_argument("--server-wait", type=int, default=600, help="vllm-server only: seconds to wait for the server")
+    ap.add_argument("--thinking", choices=["default", "on", "off"], default="default",
+                    help="vllm-server only: switch the model's reasoning on/off via chat_template_kwargs, "
+                         "if its chat template supports it")
     ap.add_argument("--clip-seconds", type=float, default=30,
                     help="gemma-4 only: split audio into clips of this length (0 = no splitting; "
                          "the E2B/E4B models truncate anything longer than 30 s)")
@@ -680,7 +759,7 @@ def main():
     todo = [(f, c, s) for f in files for c, s in tasks if (f.name, c) not in done]
 
     durations = {}
-    backend = build_backend(args.model, args.model_id, args.clip_seconds) if todo else None
+    backend = build_backend(args.model, args.model_id, args.clip_seconds, args) if todo else None
 
     for f in files:
         sub = load_16k(f)
