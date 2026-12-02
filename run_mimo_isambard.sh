@@ -75,6 +75,7 @@ echo "[$(date -Is)] Starting vLLM server"
     vllm serve "$MODEL_ID" \
         --tensor-parallel-size 4 \
         --trust-remote-code \
+        --hf-overrides '{"architectures": ["MiMoV2OmniForCausalLM"]}' \
         --gpu-memory-utilization 0.95 \
         --max-model-len "$MAX_LEN" \
         --reasoning-parser mimo \
