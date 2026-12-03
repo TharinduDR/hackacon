@@ -69,22 +69,23 @@ python -c "import librosa, soundfile, requests" 2>/dev/null || pip install -q li
 CTR=$(command -v apptainer || command -v singularity)
 
 # A temp folder the container can write to. vLLM compiles GPU kernels (DeepGEMM/nvcc) at start-up and
-# writes temp files to $TMPDIR; Isambard sets TMPDIR to /local/user/..., which is not visible inside
-# the container, so nvcc fails with "Could not open output file". Use node-local /local if it exists
-# (fast), otherwise a job folder on scratch, and make it visible in the container.
-if [[ -d /local ]]; then
-    JOBTMP="/local/user/$(id -u)/vllm-$SLURM_JOB_ID"; BIND_TMP="/local"
-else
-    JOBTMP="$SCRATCHDIR/tmp/vllm-$SLURM_JOB_ID"; BIND_TMP="$JOBTMP"
-fi
+# writes temp files to $TMPDIR. Isambard sets TMPDIR to /local/user/<uid>, which is read-only inside the
+# container, so nvcc fails with "Could not open output file". Use a job folder on scratch instead,
+# bind exactly that folder into the container as /vllm_tmp, and point every temp variable at it.
+JOBTMP="$SCRATCHDIR/tmp/vllm-$SLURM_JOB_ID"
 mkdir -p "$JOBTMP"
-echo "Temp folder for the container: $JOBTMP"
+CTR_ARGS=(--nv
+    --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR,$JOBTMP:/vllm_tmp"
+    --env "HF_HOME=$HF_HOME,HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,HF_HUB_DISABLE_TELEMETRY=1"
+    --env "TMPDIR=/vllm_tmp,TMP=/vllm_tmp,TEMP=/vllm_tmp,TEMPDIR=/vllm_tmp")
+
+# Fail fast (seconds, not after loading 300 GB) if the container still cannot write temp files
+"$CTR" exec "${CTR_ARGS[@]}" "$IMAGE" sh -c \
+    'touch "$TMPDIR/write_test" && rm "$TMPDIR/write_test" && echo "Temp folder OK inside container: $TMPDIR"' \
+    || { echo "ERROR: container cannot write to its temp folder ($JOBTMP)" >&2; exit 1; }
 
 echo "[$(date -Is)] Starting vLLM server"
-"$CTR" exec --nv \
-    --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR,$BIND_TMP" \
-    --env "HF_HOME=$HF_HOME,HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,HF_HUB_DISABLE_TELEMETRY=1" \
-    --env "TMPDIR=$JOBTMP,TMP=$JOBTMP,TEMP=$JOBTMP" \
+"$CTR" exec "${CTR_ARGS[@]}" \
     "$IMAGE" \
     vllm serve "$MODEL_ID" \
         --tensor-parallel-size 4 \
@@ -97,7 +98,7 @@ echo "[$(date -Is)] Starting vLLM server"
         --host 127.0.0.1 --port "$PORT" \
     > "logs/vllm-server-$SLURM_JOB_ID.log" 2>&1 &
 SERVER_PID=$!
-trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+trap 'kill $SERVER_PID 2>/dev/null || true; rm -rf "$JOBTMP"' EXIT
 
 # Wait for the model to load (reading ~315 GB can take 15-30 min)
 until curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; do
