@@ -21,6 +21,10 @@ set -euo pipefail
 #   mkdir -p logs "$SCRATCHDIR/containers"
 #   apptainer pull "$SCRATCHDIR/containers/vllm-mimov25-arm64.sif" docker://vllm/vllm-openai:mimov25-arm64-cu129
 #   HF_HOME="$SCRATCHDIR/hf_cache" hf download XiaomiMiMo/MiMo-V2.6-Flash-RL     # ~315 GB
+#   # audio libraries the vLLM image leaves out, installed into their own folder (login node is fine):
+#   apptainer exec --env PYTHONUSERBASE="$SCRATCHDIR/vllm_audio_pkgs" \
+#       "$SCRATCHDIR/containers/vllm-mimov25-arm64.sif" \
+#       python3 -m pip install --user --break-system-packages soundfile av librosa
 #
 # Usage: sbatch run_mimo_isambard.sh
 
@@ -39,6 +43,7 @@ mkdir -p logs
 
 MODEL_ID=XiaomiMiMo/MiMo-V2.6-Flash-RL
 IMAGE="$SCRATCHDIR/containers/vllm-mimov25-arm64.sif"
+AUDIO_PKGS="$SCRATCHDIR/vllm_audio_pkgs"     # audio libraries for the container (see setup above)
 AUDIO_DIR=03_judging_audio
 PORT=8000
 MAX_LEN=32768        # audio is ~6 tokens/s, so even HC10 + references is a few thousand tokens
@@ -77,7 +82,15 @@ mkdir -p "$JOBTMP"
 CTR_ARGS=(--nv
     --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR,$JOBTMP:/vllm_tmp"
     --env "HF_HOME=$HF_HOME,HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,HF_HUB_DISABLE_TELEMETRY=1"
-    --env "TMPDIR=/vllm_tmp,TMP=/vllm_tmp,TEMP=/vllm_tmp,TEMPDIR=/vllm_tmp")
+    --env "TMPDIR=/vllm_tmp,TMP=/vllm_tmp,TEMP=/vllm_tmp,TEMPDIR=/vllm_tmp"
+    --env "PYTHONUSERBASE=$AUDIO_PKGS")
+
+# The vLLM image ships without its optional audio libraries (vllm[audio]: soundfile, PyAV, librosa), so the
+# server rejects every audio request with 400 "Please install vllm[audio]". They are installed once into
+# $AUDIO_PKGS (see setup at the top) and picked up via PYTHONUSERBASE. Fail fast if they are missing.
+"$CTR" exec "${CTR_ARGS[@]}" "$IMAGE" python3 -c \
+    "import soundfile, av, librosa; print('Audio libraries OK inside container: soundfile', soundfile.__version__, '| av', av.__version__, '| librosa', librosa.__version__)" \
+    || { echo "ERROR: audio libraries missing in the container - run the one-off install in the setup notes" >&2; exit 1; }
 
 # Fail fast (seconds, not after loading 300 GB) if the container still cannot write temp files
 "$CTR" exec "${CTR_ARGS[@]}" "$IMAGE" sh -c \
