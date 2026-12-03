@@ -67,10 +67,24 @@ nvidia-smi    # the container needs a driver that supports CUDA >= 12.9 (top rig
 python -c "import librosa, soundfile, requests" 2>/dev/null || pip install -q librosa soundfile requests
 
 CTR=$(command -v apptainer || command -v singularity)
+
+# A temp folder the container can write to. vLLM compiles GPU kernels (DeepGEMM/nvcc) at start-up and
+# writes temp files to $TMPDIR; Isambard sets TMPDIR to /local/user/..., which is not visible inside
+# the container, so nvcc fails with "Could not open output file". Use node-local /local if it exists
+# (fast), otherwise a job folder on scratch, and make it visible in the container.
+if [[ -d /local ]]; then
+    JOBTMP="/local/user/$(id -u)/vllm-$SLURM_JOB_ID"; BIND_TMP="/local"
+else
+    JOBTMP="$SCRATCHDIR/tmp/vllm-$SLURM_JOB_ID"; BIND_TMP="$JOBTMP"
+fi
+mkdir -p "$JOBTMP"
+echo "Temp folder for the container: $JOBTMP"
+
 echo "[$(date -Is)] Starting vLLM server"
 "$CTR" exec --nv \
-    --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR" \
+    --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR,$BIND_TMP" \
     --env "HF_HOME=$HF_HOME,HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,HF_HUB_DISABLE_TELEMETRY=1" \
+    --env "TMPDIR=$JOBTMP,TMP=$JOBTMP,TEMP=$JOBTMP" \
     "$IMAGE" \
     vllm serve "$MODEL_ID" \
         --tensor-parallel-size 4 \
