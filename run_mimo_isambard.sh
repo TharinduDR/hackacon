@@ -54,6 +54,15 @@ PORT=8000
 MAX_LEN=32768        # audio is ~6 tokens/s, so even HC10 + references is a few thousand tokens
 THINKING=default     # default | on | off  (off = faster, scores without visible reasoning)
 
+# How the model is split over the 4 GPUs.
+# --tensor-parallel-size 4 fails in vLLM 0.30 for this checkpoint: some layers have 4 KV heads of 192 dims,
+# and slicing those 4 ways cuts through the 128-wide FP8 scale blocks ("size of tensor a (1856) must match
+# ... (1792)" in _shard_fp8_qkv_proj). Instead keep attention whole on every GPU (data parallel) and spread
+# only the experts over the 4 GPUs (expert parallel), ~50 GB per GPU.
+PARALLEL=(--data-parallel-size 4 --enable-expert-parallel)
+# Fallback if the above fails: attention split 2 ways (192-dim heads stay whole), experts over all 4 GPUs
+# PARALLEL=(--tensor-parallel-size 2 --data-parallel-size 2 --enable-expert-parallel)
+
 # Same Conda env as your other Isambard-AI jobs (used for the scoring client only)
 source "$HOME/miniforge3/etc/profile.d/conda.sh"
 conda activate "$SCRATCHDIR/conda-envs/llm_exp"
@@ -84,8 +93,12 @@ CTR=$(command -v apptainer || command -v singularity)
 # bind exactly that folder into the container as /vllm_tmp, and point every temp variable at it.
 JOBTMP="$SCRATCHDIR/tmp/vllm-$SLURM_JOB_ID"
 mkdir -p "$JOBTMP"
-CTR_ARGS=(--nv
+# --cleanenv: do NOT pass the host environment (conda env, LD_LIBRARY_PATH, PYTHONPATH ...) into the
+# container - it makes the container load the wrong libraries ("operator torchvision::nms does not exist").
+# Only the variables set explicitly below go in.
+CTR_ARGS=(--nv --cleanenv
     --bind "$SLURM_SUBMIT_DIR,$SCRATCHDIR,$JOBTMP:/vllm_tmp"
+    --env "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3},OMP_NUM_THREADS=${OMP_NUM_THREADS:-8},PYTHONUNBUFFERED=1"
     --env "HF_HOME=$HF_HOME,HF_HUB_CACHE=$HF_HUB_CACHE,HF_HUB_OFFLINE=1,HF_HUB_DISABLE_TELEMETRY=1"
     --env "TMPDIR=/vllm_tmp,TMP=/vllm_tmp,TEMP=/vllm_tmp,TEMPDIR=/vllm_tmp"
     --env "PYTHONUSERBASE=$AUDIO_PKGS")
@@ -106,7 +119,7 @@ echo "[$(date -Is)] Starting vLLM server"
 "$CTR" exec "${CTR_ARGS[@]}" \
     "$IMAGE" \
     vllm serve "$MODEL_ID" \
-        --tensor-parallel-size 4 \
+        "${PARALLEL[@]}" \
         --trust-remote-code \
         --gpu-memory-utilization 0.95 \
         --max-model-len "$MAX_LEN" \
