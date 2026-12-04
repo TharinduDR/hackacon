@@ -19,11 +19,14 @@ set -euo pipefail
 #
 # ONE-OFF SETUP (login node, before the first sbatch):
 #   mkdir -p logs "$SCRATCHDIR/containers"
-#   apptainer pull "$SCRATCHDIR/containers/vllm-mimov25-arm64.sif" docker://vllm/vllm-openai:mimov25-arm64-cu129
+#   # build the image on a compute node (srun ... --gpus=1 --pty bash); the login node kills the packing step:
+#   export APPTAINER_CACHEDIR="$SCRATCHDIR/apptainer_cache" APPTAINER_TMPDIR="$SCRATCHDIR/apptainer_tmp"
+#   apptainer build --mksquashfs-args="-processors 8 -mem 8G" \
+#       "$SCRATCHDIR/containers/vllm-0.30-arm64.sif" docker://vllm/vllm-openai:v0.30.0-cu129
 #   HF_HOME="$SCRATCHDIR/hf_cache" hf download XiaomiMiMo/MiMo-V2.6-Flash-RL     # ~315 GB
 #   # audio libraries the vLLM image leaves out, installed into their own folder (login node is fine):
-#   apptainer exec --env PYTHONUSERBASE="$SCRATCHDIR/vllm_audio_pkgs" \
-#       "$SCRATCHDIR/containers/vllm-mimov25-arm64.sif" \
+#   apptainer exec --bind "$SCRATCHDIR" --env PYTHONUSERBASE="$SCRATCHDIR/vllm030_audio_pkgs" \
+#       "$SCRATCHDIR/containers/vllm-0.30-arm64.sif" \
 #       python3 -m pip install --user --break-system-packages soundfile av librosa
 #
 # Usage: sbatch run_mimo_isambard.sh
@@ -42,8 +45,10 @@ cd "$SLURM_SUBMIT_DIR"
 mkdir -p logs
 
 MODEL_ID=XiaomiMiMo/MiMo-V2.6-Flash-RL
-IMAGE="$SCRATCHDIR/containers/vllm-mimov25-arm64.sif"
-AUDIO_PKGS="$SCRATCHDIR/vllm_audio_pkgs"     # audio libraries for the container (see setup above)
+# vLLM 0.30 supports MiMo-V2.6 natively (including its MXFP4 weight storage). The older mimov25 image
+# loaded the weights but produced only "!!!!" - it misreads the V2.6 checkpoint format.
+IMAGE="$SCRATCHDIR/containers/vllm-0.30-arm64.sif"
+AUDIO_PKGS="$SCRATCHDIR/vllm030_audio_pkgs"  # audio libraries for this image (see setup above)
 AUDIO_DIR=03_judging_audio
 PORT=8000
 MAX_LEN=32768        # audio is ~6 tokens/s, so even HC10 + references is a few thousand tokens
@@ -103,7 +108,6 @@ echo "[$(date -Is)] Starting vLLM server"
     vllm serve "$MODEL_ID" \
         --tensor-parallel-size 4 \
         --trust-remote-code \
-        --hf-overrides '{"architectures": ["MiMoV2OmniForCausalLM"]}' \
         --gpu-memory-utilization 0.95 \
         --max-model-len "$MAX_LEN" \
         --reasoning-parser mimo \
